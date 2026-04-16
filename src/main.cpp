@@ -5,7 +5,7 @@
 #include "tdma_protocol.h"
 
 #define WIFI_CHANNEL 1
-#define NODE_ID 3 // Cambia a 1..10 para cada nodo
+#define NODE_ID 1 // Cambia a 1..10 para cada nodo
 #define BASESTATION_MAC {0xB8, 0xF8, 0x62, 0x04, 0x5F, 0x98} // MAC actualizada de la base station
 
 static uint8_t basestation_mac[6] = BASESTATION_MAC;
@@ -13,9 +13,12 @@ static uint32_t tdma_epoch_us = 0;
 static uint16_t tdma_cycle_us = 0;
 static uint16_t tdma_slot_us = 0;
 static uint16_t tdma_guard_us = 0;
+static uint64_t tdma_unix_time_us = 0;
 static bool tdma_ready = false;
+static bool sync_started = false;
 static uint32_t next_sample_us = 0;
 static uint16_t sample_buffer[TDMA_MAX_SAMPLES_PER_PACKET] = {0};
+static uint32_t sample_local_ts_buffer[TDMA_MAX_SAMPLES_PER_PACKET] = {0};
 static uint8_t buffered_samples = 0;
 static uint32_t first_sample_ts_us = 0;
 static uint32_t dropped_sample_count = 0;
@@ -27,7 +30,7 @@ static int32_t triangleValue = 0;
 static bool triangleRising = true;
 static const int32_t TRIANGLE_MIN = 0;
 static const int32_t TRIANGLE_MAX = 10000;
-static const int32_t TRIANGLE_STEP = 100;
+static const int32_t TRIANGLE_STEP = 1;
 
 static inline uint16_t readSensorValue() {
     if (triangleRising) {
@@ -65,6 +68,13 @@ static uint32_t currentSlotCycle(uint32_t now_us) {
     return (now_us - tdma_epoch_us) / tdma_cycle_us;
 }
 
+static inline uint64_t localMicrosToUnixUs(uint32_t sample_local_us) {
+    // Convierte micros() local al tiempo absoluto tomando como ancla el ultimo SYNC TDMA.
+    int32_t delta_us = static_cast<int32_t>(sample_local_us - tdma_epoch_us);
+    int64_t sample_unix = static_cast<int64_t>(tdma_unix_time_us) + static_cast<int64_t>(delta_us);
+    return sample_unix > 0 ? static_cast<uint64_t>(sample_unix) : 0;
+}
+
 static void sendDataPacket() {
     if (buffered_samples == 0) {
         return;
@@ -89,6 +99,22 @@ static void sendDataPacket() {
         Serial.print(" con ");
         Serial.print(buffered_samples);
         Serial.print(" muestras");
+        if (tdma_ready) {
+            uint64_t first_unix_us = localMicrosToUnixUs(sample_local_ts_buffer[0]);
+            uint64_t last_unix_us = localMicrosToUnixUs(sample_local_ts_buffer[buffered_samples - 1]);
+            bool unix_increasing = true;
+            for (uint8_t i = 1; i < buffered_samples; i++) {
+                uint64_t prev_unix = localMicrosToUnixUs(sample_local_ts_buffer[i - 1]);
+                uint64_t curr_unix = localMicrosToUnixUs(sample_local_ts_buffer[i]);
+                if (curr_unix <= prev_unix) {
+                    unix_increasing = false;
+                    break;
+                }
+            }
+            Serial.printf(" | unix_first=%llu unix_last=%llu", static_cast<unsigned long long>(first_unix_us), static_cast<unsigned long long>(last_unix_us));
+            Serial.print(" | abs_ts=");
+            Serial.print(unix_increasing ? "OK" : "REV");
+        }
         if (dropped_sample_count > 0) {
             Serial.print(" | drop=");
             Serial.print(dropped_sample_count);
@@ -121,14 +147,27 @@ static void OnDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len)
     tdma_cycle_us = packet.cycle_us;
     tdma_slot_us = packet.slot_us;
     tdma_guard_us = packet.guard_us;
+    tdma_unix_time_us = packet.unix_time_us;
     tdma_ready = true;
+
+    if (!sync_started) {
+        // El muestreo arranca solo cuando llega el primer SYNC valido del basestation.
+        sync_started = true;
+        next_sample_us = micros();
+        buffered_samples = 0;
+        first_sample_ts_us = 0;
+        dropped_sample_count = 0;
+        last_sent_cycle = UINT32_MAX;
+        Serial.println("NODE: primer SYNC recibido, inicio de muestreo habilitado");
+    }
+
     Serial.print("NODE: sync recibido, ciclo= ");
     Serial.print(tdma_cycle_us);
     Serial.print(" us, slot= ");
     Serial.print(tdma_slot_us);
     Serial.print(" us, guard= ");
     Serial.print(tdma_guard_us);
-    Serial.println(" us");
+    Serial.printf(" us, unix=%llu\n", static_cast<unsigned long long>(tdma_unix_time_us));
 }
 
 void setup() {
@@ -172,15 +211,18 @@ void setup() {
 void loop() {
     uint32_t now_us = micros();
 
-    if (next_sample_us == 0) {
-        next_sample_us = now_us;
+    if (!sync_started) {
+        delay(0);
+        return;
     }
 
     if ((int32_t)(now_us - next_sample_us) >= 0) {
         if (buffered_samples < TDMA_MAX_SAMPLES_PER_PACKET) {
+            uint32_t sample_local_us = now_us;
             if (buffered_samples == 0) {
-                first_sample_ts_us = next_sample_us;
+                first_sample_ts_us = sample_local_us;
             }
+            sample_local_ts_buffer[buffered_samples] = sample_local_us;
             sample_buffer[buffered_samples++] = readSensorValue();
         } else {
             dropped_sample_count++;
